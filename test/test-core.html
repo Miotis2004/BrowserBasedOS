@@ -1,0 +1,203 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Core test harness</title>
+<style>body{font:13px monospace;margin:8px}#log div{padding:1px 0}
+.pass{color:green}.fail{color:red;font-weight:bold}iframe{border:1px solid #999}</style>
+</head>
+<body>
+<h3>Core test harness</h3>
+<div id="log"></div>
+<iframe id="os" src="/" width="1280" height="760"></iframe>
+<script>
+const log = document.getElementById('log');
+const results = [];
+function record(name, ok, extra) {
+  results.push({ name, ok, extra });
+  const div = document.createElement('div');
+  div.className = ok ? 'pass' : 'fail';
+  div.textContent = (ok ? 'PASS ' : 'FAIL ') + name + (extra ? ' — ' + extra : '');
+  log.appendChild(div);
+}
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+function frame() { return document.getElementById('os').contentWindow; }
+function doc() { return frame().document; }
+
+function firePointer(target, type, x, y) {
+  const PE = frame().PointerEvent;
+  const ev = new PE(type, { clientX: x, clientY: y, bubbles: true, cancelable: true });
+  target.dispatchEvent(ev);
+}
+
+function dragWindow(win, dx, dy) {
+  const w = frame();
+  const titlebar = win.el.querySelector('.titlebar');
+  const r = titlebar.getBoundingClientRect();
+  firePointer(titlebar, 'pointerdown', r.left + 50, r.top + 10);
+  firePointer(w, 'pointermove', r.left + 50 + dx / 2, r.top + 10 + dy / 2);
+  firePointer(w, 'pointermove', r.left + 50 + dx, r.top + 10 + dy);
+  firePointer(w, 'pointerup', r.left + 50 + dx, r.top + 10 + dy);
+}
+
+async function main() {
+  // wait for boot
+  for (let i = 0; i < 50 && !frame().bos; i++) await sleep(100);
+  const w = frame();
+  if (!w.bos) { record('boot', false, 'bos never appeared'); return; }
+  record('boot', true);
+
+  const { wm, vfs, registry } = w.bos;
+
+  // clean up legacy paths from earlier harness versions
+  for (const p of ['/Documents/Sub', '/Documents/Renamed', '/Documents/hello.txt', '/Documents/persist.txt']) {
+    try { await vfs.remove(p); } catch { /* not there */ }
+  }
+  // sweep leftover harness dirs from failed runs
+  for (const e of await vfs.list('/Documents')) {
+    if (e.name.startsWith('harness-')) { try { await vfs.remove(e.path); } catch {} }
+  }
+
+  // open two test windows
+  registry.register({
+    id: 't1', name: 'T1', icon: 'T', width: 400, height: 300,
+    create(root, os) {
+      root.textContent = 't1';
+      let n = 0;
+      const iv = setInterval(() => { root.textContent = 't1 ' + (++n); }, 50);
+      os.addCleanup(() => { clearInterval(iv); root.textContent = 'CLEANED'; });
+    },
+  });
+  registry.register({ id: 't2', name: 'T2', icon: 'T', width: 350, height: 250, create(root) { root.textContent = 't2'; } });
+
+  const win1 = wm.openApp('t1');
+  const win2 = wm.openApp('t2');
+  record('open two windows', !!win1 && !!win2 && wm.listWindows().length === 2);
+  record('focus: last opened focused', win2.el.classList.contains('focused') && !win1.el.classList.contains('focused'));
+
+  // drag win2
+  const x0 = win2.x, y0 = win2.y;
+  dragWindow(win2, 60, 40);
+  record('drag moves window', win2.x === x0 + 60 && win2.y === y0 + 40, `(${x0},${y0}) -> (${win2.x},${win2.y})`);
+
+  // drag far off-screen left/top: must clamp
+  dragWindow(win2, -5000, -5000);
+  const clamped = win2.x >= -(win2.w - 80) && win2.y >= 0;
+  record('drag clamps on screen', clamped, `x=${win2.x} y=${win2.y}`);
+
+  // resize via se handle
+  const w0 = win2.w, h0 = win2.h;
+  const se = win2.el.querySelector('.rz-se');
+  const r = se.getBoundingClientRect();
+  firePointer(se, 'pointerdown', r.left + 2, r.top + 2);
+  firePointer(w, 'pointermove', r.left + 102, r.top + 62);
+  firePointer(w, 'pointerup', r.left + 102, r.top + 62);
+  record('resize works', win2.w === w0 + 100 && win2.h === h0 + 60, `${w0}x${h0} -> ${win2.w}x${win2.h}`);
+
+  // minimize + taskbar restore
+  wm.minimizeWin(win2);
+  record('minimize hides', win2.minimized && win2.el.classList.contains('hidden'));
+  const tbBtns = [...doc().querySelectorAll('.tb-app')];
+  record('taskbar shows both apps', tbBtns.length === 2);
+  tbBtns.find(b => b.textContent.includes('T2')).click();
+  record('taskbar click restores', !win2.minimized && win2.el.classList.contains('focused'));
+
+  // maximize / restore
+  wm.toggleMaximize(win2);
+  const st = win2.el.style;
+  record('maximize fills', win2.maximized && st.width === '100%' && st.height === '100%');
+  wm.toggleMaximize(win2);
+  record('restore returns size', !win2.maximized && win2.w === w0 + 100);
+
+  // focus order: click win1 body -> focused
+  firePointer(win1.body, 'pointerdown', 10, 10);
+  record('click focuses window', win1.el.classList.contains('focused') && !win2.el.classList.contains('focused'));
+
+  // close runs cleanup
+  const t1root = win1.body;
+  wm.closeWindow(win1);
+  record('close removes window', wm.listWindows().length === 1 && !doc().contains(win1.el));
+  await sleep(150);
+  record('cleanup stopped timer', t1root.textContent === 'CLEANED', t1root.textContent);
+
+  // VFS basics (unique temp dir per run so re-runs don't collide)
+  const dir = '/Documents/harness-' + Date.now();
+  await vfs.mkdir(dir);
+  const step = async (name, fn) => {
+    try { await fn(); record(name, true); }
+    catch (e) { record(name, false, e.message + ' | ' + (e.stack || '').split('\n')[1]); }
+  };
+  await step('vfs write+read', async () => {
+    await vfs.write(dir + '/hello.txt', 'hello vfs');
+    if (await vfs.read(dir + '/hello.txt') !== 'hello vfs') throw new Error('read mismatch');
+  });
+  await step('vfs list', async () => {
+    const list = await vfs.list(dir);
+    if (!list.some(e => e.name === 'hello.txt')) throw new Error('hello.txt not listed; got ' + JSON.stringify(list.map(e => e.name)));
+  });
+  await step('vfs mkdir Sub', () => vfs.mkdir(dir + '/Sub'));
+  await step('vfs write inner', () => vfs.write(dir + '/Sub/inner.txt', 'inner'));
+  await step('vfs rename folder', async () => {
+    await vfs.rename(dir + '/Sub', dir + '/Renamed');
+    if (await vfs.read(dir + '/Renamed/inner.txt') !== 'inner') throw new Error('content lost');
+  });
+  await step('vfs recursive delete', async () => {
+    await vfs.remove(dir);
+    if (await vfs.exists(dir + '/Renamed/inner.txt')) throw new Error('still exists');
+  });
+  await step('vfs write to missing parent rejected', async () => {
+    let threw = false;
+    try { await vfs.write(dir + '/NoSuchDir/x.txt', 'x'); } catch { threw = true; }
+    if (!threw) throw new Error('should have thrown');
+  });
+
+  // shell UI: desktop context menu + start menu search
+  const desktop = doc().getElementById('desktop');
+  desktop.dispatchEvent(new w.MouseEvent('contextmenu',
+    { bubbles: true, cancelable: true, clientX: 300, clientY: 300 }));
+  const menu = doc().getElementById('context-menu');
+  record('desktop right-click shows menu',
+    !menu.classList.contains('hidden') && menu.children.length >= 4);
+  menu.children[0].click(); // New Folder
+  await sleep(80);
+  record('new folder opens modal', !doc().getElementById('modal-backdrop').classList.contains('hidden'));
+  doc().querySelector('#modal input').value = 'CtxFolder';
+  [...doc().querySelectorAll('#modal .btn')].find(b => b.textContent === 'OK').click();
+  await sleep(120);
+  record('new folder created in VFS', await w.bos.vfs.exists('/Documents/CtxFolder'));
+  try { await w.bos.vfs.remove('/Documents/CtxFolder'); } catch {}
+  doc().getElementById('start-btn').click();
+  const search = doc().getElementById('start-search');
+  search.value = 'zzz-nothing';
+  search.dispatchEvent(new w.Event('input', { bubbles: true }));
+  record('start search shows no-match message',
+    doc().getElementById('start-list').textContent.includes('No apps match'));
+  search.value = 'T1';
+  search.dispatchEvent(new w.Event('input', { bubbles: true }));
+  record('start search filters apps',
+    doc().querySelectorAll('.start-item').length === 1 &&
+    doc().querySelector('.start-item').textContent.includes('T1'));
+  doc().getElementById('start-btn').click();
+
+  // persistence across iframe reload (dir was removed by the delete test; recreate)
+  await vfs.mkdir(dir);
+  await step('vfs write persist', () => vfs.write(dir + '/persist.txt', 'persist me'));
+  document.getElementById('os').contentWindow.location.reload();
+  for (let i = 0; i < 50 && !frame().bos; i++) await sleep(100);
+  const w2 = frame();
+  const still = w2 && await w2.bos.vfs.read(dir + '/persist.txt') === 'persist me';
+  record('vfs survives reload', !!still);
+  record('seeded welcome file', !!(await w2.bos.vfs.read('/Documents/Welcome.txt')));
+
+  const passed = results.filter(r => r.ok).length;
+  try { await w2.bos.vfs.remove(dir); } catch {} // tidy up
+  const banner = document.createElement('div');
+  banner.style.cssText = 'font-size:16px;font-weight:bold;margin-top:8px';
+  banner.textContent = `RESULT: ${passed}/${results.length} passed`;
+  banner.className = passed === results.length ? 'pass' : 'fail';
+  log.prepend(banner);
+  record('summary', passed === results.length, `${passed}/${results.length}`);
+}
+window.addEventListener('load', () => { main().catch(e => record('harness', false, e.message)); });
+</script>
+</body>
+</html>

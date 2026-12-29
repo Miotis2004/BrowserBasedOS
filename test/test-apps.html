@@ -1,0 +1,550 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Apps test harness</title>
+<style>body{font:13px monospace;margin:8px}#log div{padding:1px 0}
+.pass{color:green}.fail{color:red;font-weight:bold}iframe{border:1px solid #999}</style>
+</head>
+<body>
+<h3>Apps test harness</h3>
+<div id="log"></div>
+<iframe id="os" src="/" width="1280" height="800"></iframe>
+<script>
+const log = document.getElementById('log');
+const results = [];
+function record(name, ok, extra) {
+  results.push({ name, ok, extra });
+  const div = document.createElement('div');
+  div.className = ok ? 'pass' : 'fail';
+  div.textContent = (ok ? 'PASS ' : 'FAIL ') + name + (extra ? ' — ' + extra : '');
+  log.appendChild(div);
+}
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const frame = () => document.getElementById('os').contentWindow;
+const doc = () => frame().document;
+const wmApi = () => frame().bos.wm;
+const vfsApi = () => frame().bos.vfs;
+const wins = () => wmApi().listWindows();
+
+let errs = [];
+function hookErrors() {
+  const w = frame();
+  const orig = w.console.error;
+  w.console.error = (...a) => { errs.push(a.map(String).join(' ')); orig.apply(w.console, a); };
+  w.addEventListener('error', (e) => errs.push('onerror: ' + (e.message || e)));
+  w.addEventListener('unhandledrejection', (e) =>
+    errs.push('rejection: ' + ((e.reason && e.reason.message) || e.reason)));
+}
+
+async function openApp(id, args) { const win = wmApi().openApp(id, args); await sleep(220); return win; }
+async function closeWin(win) { wmApi().closeWindow(win); await sleep(140); }
+const modalUp = () => !doc().querySelector('#modal-backdrop').classList.contains('hidden');
+const modalBtn = (text) =>
+  [...doc().querySelectorAll('#modal button')].find(b => b.textContent.trim() === text);
+async function answerPrompt(value) {
+  const inp = doc().querySelector('#modal input');
+  inp.value = value;
+  modalBtn('OK').click();
+  await sleep(200);
+}
+async function answerConfirm(label) {
+  const b = modalBtn(label) || doc().querySelector('#modal .btn.primary, #modal .btn.danger');
+  b.click();
+  await sleep(200);
+}
+async function answerCancel() { modalBtn('Cancel').click(); await sleep(200); }
+const btnIn = (win, text) =>
+  [...win.el.querySelectorAll('button')].find(b => b.textContent.includes(text));
+function clickEl(el) { const C = frame().MouseEvent; el.dispatchEvent(new C('click', { bubbles: true })); }
+function dblclickEl(el) { const C = frame().MouseEvent; el.dispatchEvent(new C('dblclick', { bubbles: true })); }
+function keyDown(key, opts = {}, target) {
+  const C = frame().KeyboardEvent;
+  const ev = new C('keydown',
+    Object.assign({ key, bubbles: true, cancelable: true }, opts));
+  (target || frame()).dispatchEvent(ev);
+}
+function inputEvent(el) { const C = frame().Event; el.dispatchEvent(new C('input', { bubbles: true })); }
+function pointerOn(el, type, x, y) {
+  const C = frame().PointerEvent;
+  const ev = new C(type,
+    { clientX: x, clientY: y, bubbles: true, cancelable: true, pointerId: 1, isPrimary: true });
+  el.dispatchEvent(ev);
+}
+const IDS = ['file-manager', 'text-editor', 'terminal', 'calculator', 'paint',
+  'image-viewer', 'music-synth', 'calendar', 'clock', 'notes', 'todo', 'settings',
+  'task-manager', 'markdown-viewer', 'spreadsheet', 'code-runner', 'snake',
+  'minesweeper', 'game-2048', 'system-info'];
+
+async function main() {
+  for (let i = 0; i < 60 && !frame().bos; i++) await sleep(100);
+  const w = frame();
+  if (!w.bos) { record('boot', false, 'bos never appeared'); return; }
+  hookErrors();
+  record('boot', true);
+
+  // --- registry ---
+  const ids = w.bos.registry.all().map(a => a.id);
+  record('20 apps registered', ids.length === 20 && IDS.every(id => ids.includes(id)),
+    ids.length + ' registered');
+
+  // --- smoke test: open + close every app, watch for errors ---
+  for (const id of IDS) {
+    errs = [];
+    let win = null;
+    try {
+      win = await openApp(id);
+      const hasBody = win && win.el.querySelector('.app-fill, .window-body, canvas, textarea, table, input');
+      await closeWin(win);
+      const gone = !wins().includes(win);
+      record('smoke: ' + id, !!hasBody && gone && errs.length === 0,
+        errs.length ? 'errors: ' + errs.join(' | ') : (gone ? '' : 'window not closed'));
+    } catch (e) {
+      record('smoke: ' + id, false, e.message);
+      if (win) { try { await closeWin(win); } catch {} }
+    }
+    if (modalUp()) { await answerCancel(); }
+  }
+
+  // --- calculator ---
+  {
+    const win = await openApp('calculator');
+    const disp = win.el.querySelector('#calc-display');
+    for (const t of ['2', '+', '3', '×', '4', '=']) clickEl(btnIn(win, t));
+    record('calc: 2+3×4 = 14 (precedence)', disp.textContent === '14', disp.textContent);
+    clickEl(btnIn(win, 'C'));
+    for (const t of ['8', '÷', '0', '=']) clickEl(btnIn(win, t));
+    record('calc: divide by zero message', disp.textContent === 'Cannot divide by zero',
+      disp.textContent);
+    await closeWin(win);
+  }
+
+  // --- terminal ---
+  {
+    const win = await openApp('terminal');
+    const input = win.el.querySelector('#term-in');
+    const out = win.el.querySelector('#term-out');
+    const prompt = win.el.querySelector('#term-prompt');
+    const run = async (cmd) => {
+      input.value = cmd;
+      keyDown('Enter', {}, input);
+      await sleep(280);
+    };
+    await run('mkdir harness');
+    await run('ls /');
+    record('term: mkdir + ls', out.textContent.includes('harness'));
+    await run('cd harness');
+    record('term: cd', prompt.textContent === '/harness $', prompt.textContent);
+    await run('echo hello world > f.txt');
+    await run('cat f.txt');
+    record('term: echo redirect + cat', out.textContent.includes('hello world'));
+    await run('cd /Documents');
+    await run('cd Welcome.txt');
+    record('term: cd into file errors', out.textContent.includes('not a directory'));
+    await run('pwd');
+    record('term: pwd', out.textContent.trimEnd().endsWith('/Documents'));
+    await run('cd /');
+    await run('rm harness');
+    await sleep(600);
+    const stillThere = await vfsApi().exists('/harness');
+    record('term: cleanup rm', !stillThere,
+      stillThere ? 'still exists; term tail: ' + out.textContent.slice(-160).replace(/\n/g, ' | ') : '');
+    await closeWin(win);
+  }
+
+  // --- spreadsheet ---
+  {
+    const win = await openApp('spreadsheet');
+    clickEl(win.el.querySelector('#ss-demo'));
+    await sleep(150);
+    const cell = (ref) => win.el.querySelector(`td[data-ref="${ref}"]`).textContent;
+    record('sheet: SUM demo = 60', cell('A4') === '60', cell('A4'));
+    record('sheet: AVERAGE demo = 20', cell('B1') === '20', cell('B1'));
+    record('sheet: circular ref shows #CIRC!', cell('C1') === '#CIRC!', cell('C1'));
+    clickEl(win.el.querySelector('#ss-clear'));
+    await sleep(100);
+    record('sheet: clear all empties grid', cell('A4') === '' && cell('C1') === '');
+    await closeWin(win);
+  }
+
+  // --- code runner ---
+  {
+    const win = await openApp('code-runner');
+    const code = win.el.querySelector('#cr-code');
+    const out = win.el.querySelector('#cr-out');
+    code.value = "console.log(1+1);\nthrow new Error('boom');";
+    clickEl(win.el.querySelector('#cr-run'));
+    await sleep(1600);
+    record('runner: log output', out.textContent.includes('2'), out.textContent.slice(0, 80));
+    record('runner: error shown', out.textContent.includes('boom'));
+    code.value = 'while (true) {}';
+    clickEl(win.el.querySelector('#cr-run'));
+    await sleep(5900);
+    record('runner: infinite loop timeout', out.textContent.includes('Timed out'));
+    await closeWin(win);
+  }
+
+  // --- markdown viewer safety ---
+  {
+    const win = await openApp('markdown-viewer');
+    const src = win.el.querySelector('#md-src');
+    const prev = win.el.querySelector('#md-preview');
+    src.value = '# Hi\n\n<script>window.__pwned=1<\/script>\n\n[x](javascript:window.__pwned=2)';
+    inputEvent(src);
+    await sleep(150);
+    record('md: script tag rendered as inert text',
+      prev.textContent.includes('<script>') && !prev.querySelector('script') &&
+      !frame().__pwned);
+    record('md: javascript: link neutralised',
+      !prev.querySelector('a[href^="javascript:"]'));
+    await closeWin(win);
+  }
+
+  // --- paint -> save -> image viewer ---
+  {
+    const win = await openApp('paint');
+    const canvas = win.el.querySelector('#pt-canvas');
+    const r = canvas.getBoundingClientRect();
+    const pixels = () => {
+      const d = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] < 240 || d[i + 1] < 240 || d[i + 2] < 240) n++;
+      return n;
+    };
+    pointerOn(canvas, 'pointerdown', r.left + 60, r.top + 60);
+    pointerOn(canvas, 'pointermove', r.left + 200, r.top + 160);
+    pointerOn(canvas, 'pointerup', r.left + 200, r.top + 160);
+    const painted = pixels();
+    record('paint: stroke draws pixels', painted > 50, painted + ' px');
+    clickEl(win.el.querySelector('#pt-save'));
+    await sleep(150);
+    await answerPrompt('/Pictures/harness-draw.png');
+    const rec = await vfsApi().stat('/Pictures/harness-draw.png');
+    record('paint: save writes PNG to VFS',
+      !!rec && rec.data.startsWith('data:image/png'), rec ? rec.data.slice(0, 22) : 'missing');
+    clickEl(win.el.querySelector('#pt-undo'));
+    await sleep(100);
+    record('paint: undo removes stroke', pixels() === 0, pixels() + ' px left');
+    await closeWin(win);
+
+    const iv = await openApp('image-viewer', { path: '/Pictures/harness-draw.png' });
+    const img = iv.el.querySelector('#iv-img');
+    record('viewer: opens saved image',
+      img && img.style.display !== 'none' && img.src.startsWith('data:image/png'));
+    clickEl(iv.el.querySelector('#iv-zin'));
+    await sleep(80);
+    record('viewer: zoom applies transform', /scale/.test(img.style.transform), img.style.transform);
+    await closeWin(iv);
+    await vfsApi().remove('/Pictures/harness-draw.png');
+  }
+
+  // --- text editor: open/save + unsaved warning ---
+  {
+    const win = await openApp('text-editor', { path: '/Documents/Welcome.txt' });
+    const area = win.el.querySelector('#te-area');
+    record('editor: loads file from VFS', area.value.includes('Welcome to Browser OS'));
+    area.value += '\nEDITED BY HARNESS';
+    inputEvent(area);
+    record('editor: dirty marker in title', win.title.includes('•'), win.title);
+    clickEl(btnIn(win, 'Save'));
+    await sleep(250);
+    const saved = await vfsApi().read('/Documents/Welcome.txt');
+    record('editor: save writes to VFS', saved.includes('EDITED BY HARNESS'));
+    await wmApi().attemptClose(win);
+    await sleep(120);
+    record('editor: clean close, no warning', !modalUp() && !wins().includes(win));
+
+    const win2 = await openApp('text-editor', { path: '/Documents/Welcome.txt' });
+    const area2 = win2.el.querySelector('#te-area');
+    area2.value += ' DIRTY';
+    inputEvent(area2);
+    wmApi().attemptClose(win2);            // do NOT await: modal must be answered first
+    await sleep(250);
+    record('editor: unsaved warning appears', modalUp());
+    await answerCancel();
+    await sleep(150);
+    record('editor: cancel keeps window open', !modalUp() && wins().includes(win2));
+    wmApi().attemptClose(win2);            // do NOT await again
+    await sleep(250);
+    await answerConfirm('Discard');
+    await sleep(200);
+    record('editor: discard closes window', !wins().includes(win2));
+    // restore original content
+    await vfsApi().write('/Documents/Welcome.txt',
+      'Welcome to Browser OS!\n\nThis file lives in a virtual file system\nstored in your browser (IndexedDB).\nIt survives page reloads.\n\n- Open Text Editor to create files\n- Open Terminal and try: ls /\n');
+  }
+
+  // --- file manager ---
+  {
+    const win = await openApp('file-manager');
+    await sleep(250);
+    const rowOf = (p) => [...win.el.querySelectorAll('.frow')]
+      .find(r => r.dataset.path === p);
+    record('fm: lists Welcome.txt', !!rowOf('/Documents/Welcome.txt'));
+    dblclickEl(rowOf('/Documents/Welcome.txt'));
+    await sleep(350);
+    record('fm: double-click opens Text Editor',
+      wins().some(x => x.def.id === 'text-editor'));
+    clickEl(win.el.querySelector('[data-a="newfile"]'));
+    await sleep(150);
+    await answerPrompt('harness-fm.txt');
+    record('fm: new file via modal', !!rowOf('/Documents/harness-fm.txt'));
+    clickEl(rowOf('/Documents/harness-fm.txt'));
+    clickEl(win.el.querySelector('[data-a="delete"]'));
+    await sleep(150);
+    await answerConfirm('Delete');
+    record('fm: delete via modal', !rowOf('/Documents/harness-fm.txt'));
+    for (const x of wins().slice()) await closeWin(x);
+  }
+
+  // --- settings ---
+  {
+    const win = await openApp('settings');
+    clickEl(win.el.querySelector('[data-theme="light"]'));
+    await sleep(100);
+    record('settings: light theme applies', doc().body.dataset.theme === 'light');
+    const swatch = win.el.querySelector('#st-accents').children[1];
+    clickEl(swatch);
+    await sleep(100);
+    const accent = doc().body.style.getPropertyValue('--accent');
+    record('settings: accent applies', !!accent, accent);
+    const wall = win.el.querySelector('#st-walls').children[2];
+    clickEl(wall);
+    await sleep(100);
+    record('settings: wallpaper class applies',
+      /wp-\d/.test(doc().querySelector('#desktop').className),
+      doc().querySelector('#desktop').className);
+    clickEl(win.el.querySelector('[data-theme="dark"]'));
+    clickEl(win.el.querySelector('#st-accents').children[0]);
+    clickEl(win.el.querySelector('#st-walls').children[0]);
+    await sleep(100);
+    await closeWin(win);
+  }
+
+  // --- task manager ---
+  {
+    const snake = await openApp('snake');
+    const notes = await openApp('notes');
+    const tm = await openApp('task-manager');
+    await sleep(200);
+    record('tm: lists running windows',
+      tm.el.querySelectorAll('#tm-body tr').length === 3,
+      tm.el.querySelectorAll('#tm-body tr').length + ' rows');
+    const row = [...tm.el.querySelectorAll('#tm-body tr')]
+      .find(tr => tr.textContent.includes('Snake'));
+    row.querySelector('button').click();
+    await sleep(200);
+    await answerConfirm('End task');
+    await sleep(250);
+    record('tm: end task closes window',
+      !wins().includes(snake) && tm.el.querySelectorAll('#tm-body tr').length === 2);
+    for (const x of wins().slice()) await closeWin(x);
+  }
+
+  // --- notes ---
+  {
+    const win = await openApp('notes');
+    clickEl(win.el.querySelector('#nt-new'));
+    await sleep(150);
+    await answerPrompt('Harness note');
+    const body = win.el.querySelector('#nt-body');
+    body.value = 'body text here';
+    inputEvent(body);
+    await sleep(150);
+    const stored = JSON.parse(frame().localStorage.getItem('bos.notes') || '[]');
+    record('notes: create + autosave to localStorage',
+      stored.some(n => n.title === 'Harness note' && n.body === 'body text here'));
+    clickEl(win.el.querySelector('#nt-del'));
+    await sleep(150);
+    await answerConfirm('Delete');
+    const after = JSON.parse(frame().localStorage.getItem('bos.notes') || '[]');
+    record('notes: delete removes note', !after.some(n => n.title === 'Harness note'));
+    await closeWin(win);
+  }
+
+  // --- todo ---
+  {
+    const win = await openApp('todo');
+    const input = win.el.querySelector('#td-input');
+    input.value = 'harness task';
+    keyDown('Enter', {}, input);
+    await sleep(150);
+    const list = win.el.querySelector('#td-list');
+    record('todo: add task', list.textContent.includes('harness task'));
+    const cb = list.querySelector('input[type="checkbox"]');
+    cb.click();
+    await sleep(120);
+    const stored = JSON.parse(frame().localStorage.getItem('bos.todo') || '[]');
+    record('todo: toggle persists done state',
+      stored.some(t => t.text === 'harness task' && t.done));
+    const row = [...list.querySelectorAll('div')].find(d => d.textContent.includes('harness task'));
+    const del = [...row.querySelectorAll('button')].find(b => b.title === 'Delete');
+    del.click();
+    await sleep(150);
+    const after = JSON.parse(frame().localStorage.getItem('bos.todo') || '[]');
+    record('todo: delete removes task', !after.some(t => t.text === 'harness task'));
+    await closeWin(win);
+  }
+
+  // --- calendar ---
+  {
+    // remove leftovers from previous runs (a failed edit-to-empty would strand one)
+    const pre = JSON.parse(frame().localStorage.getItem('bos.calendar') || '[]');
+    const preClean = pre.filter(e => e.title !== 'Harness event');
+    if (preClean.length !== pre.length)
+      frame().localStorage.setItem('bos.calendar', JSON.stringify(preClean));
+    const win = await openApp('calendar');
+    await sleep(150);
+    const today = new Date().getDate();
+    const grid = win.el.querySelector('#cal-grid');
+    const cell = [...grid.children].find(c =>
+      c.firstElementChild && c.firstElementChild.textContent === String(today));
+    clickEl(cell);
+    await sleep(150);
+    await answerPrompt('Harness event');
+    await answerPrompt('10:00');
+    record('calendar: add event shows chip', grid.textContent.includes('Harness event'));
+    const stored = JSON.parse(frame().localStorage.getItem('bos.calendar') || '[]');
+    record('calendar: event persisted',
+      stored.some(e => e.title === 'Harness event' && e.time === '10:00'));
+    const chip = [...grid.querySelectorAll('div')].find(d => d.textContent.includes('Harness event') && d.title === 'Click to edit');
+    clickEl(chip);
+    await sleep(150);
+    await answerPrompt('');           // empty title = delete path
+    await answerConfirm('Delete');
+    record('calendar: edit-to-empty deletes event',
+      !grid.textContent.includes('Harness event'));
+    await closeWin(win);
+  }
+
+  // --- clock ---
+  {
+    const win = await openApp('clock');
+    await sleep(100);
+    const tabs = win.el.querySelectorAll('[data-tab]');
+    record('clock: 4 tabs render', tabs.length === 4, tabs.length + ' tabs');
+    record('clock: current time shows', /\d/.test(win.el.querySelector('#clk-time').textContent));
+    const swTab = [...tabs].find(b => /stopwatch/i.test(b.textContent));
+    clickEl(swTab);
+    await sleep(100);
+    clickEl(win.el.querySelector('#sw-start'));
+    await sleep(450);
+    const disp = win.el.querySelector('#sw-display').textContent;
+    record('clock: stopwatch runs', disp !== '00:00.0', disp);
+    clickEl(win.el.querySelector('#sw-reset'));
+    const tmTab = [...tabs].find(b => /timer/i.test(b.textContent));
+    clickEl(tmTab);
+    await sleep(80);
+    record('clock: timer tab renders', !!win.el.querySelector('#tm-display'));
+    const alTab = [...tabs].find(b => /alarm/i.test(b.textContent));
+    clickEl(alTab);
+    await sleep(80);
+    record('clock: alarms tab renders', !!win.el.querySelector('#al-list'));
+    await closeWin(win);
+  }
+
+  // --- music synth ---
+  {
+    const win = await openApp('music-synth');
+    const keys = win.el.querySelector('#ms-keys');
+    record('synth: piano keys rendered', keys.children.length >= 12, keys.children.length + ' keys');
+    const k = keys.children[2];
+    const r = k.getBoundingClientRect();
+    pointerOn(k, 'pointerdown', r.left + 5, r.top + 5);
+    await sleep(150);
+    pointerOn(frame(), 'pointerup', r.left + 5, r.top + 5);
+    record('synth: key press no errors', errs.length === 0, errs.join(' | '));
+    await closeWin(win);
+  }
+
+  // --- minesweeper ---
+  {
+    const win = await openApp('minesweeper');
+    const grid = win.el.querySelector('#ms-grid');
+    record('mines: 9×9 grid', grid.children.length === 81, grid.children.length + ' cells');
+    const center = grid.children[4 * 9 + 4];
+    center.click();
+    await sleep(150);
+    record('mines: first click is safe (never a mine)',
+      center.textContent !== '💣' && center.style.background !== '');
+    const far = grid.children[0];
+    const Ctx = frame().MouseEvent;
+    far.dispatchEvent(new Ctx('contextmenu', { bubbles: true, cancelable: true }));
+    await sleep(100);
+    record('mines: right-click flags', far.textContent === '🚩');
+    record('mines: mine counter decrements',
+      win.el.querySelector('#ms-mines').textContent === '9',
+      win.el.querySelector('#ms-mines').textContent);
+    await closeWin(win);
+  }
+
+  // --- snake ---
+  {
+    const win = await openApp('snake');
+    record('snake: window focused for keys', win.el.classList.contains('focused'));
+    clickEl(win.el.querySelector('#sk-start'));
+    await sleep(700);
+    const overlay = win.el.querySelector('#sk-overlay');
+    record('snake: game starts (overlay hidden)',
+      overlay.style.display === 'none' || overlay.classList.contains('hidden') ||
+      overlay.style.opacity === '0');
+    keyDown('ArrowUp');
+    keyDown('ArrowLeft');
+    await sleep(400);
+    record('snake: arrow keys no errors', errs.length === 0, errs.join(' | '));
+    await closeWin(win);
+  }
+
+  // --- 2048 ---
+  {
+    const win = await openApp('game-2048');
+    const board = win.el.querySelector('#gt-board');
+    const tiles = () => [...board.children].filter(c => c.textContent).length;
+    record('2048: starts with 2 tiles', tiles() === 2, tiles() + ' tiles');
+    keyDown('ArrowLeft');
+    await sleep(120);
+    record('2048: move spawns/merges without errors',
+      errs.length === 0 && tiles() >= 1, errs.join(' | '));
+    clickEl(win.el.querySelector('#gt-new'));
+    await sleep(100);
+    record('2048: new game resets to 2 tiles', tiles() === 2, tiles() + ' tiles');
+    await closeWin(win);
+  }
+
+  // --- system info ---
+  {
+    const win = await openApp('system-info');
+    await sleep(400);
+    const body = win.el.querySelector('#si-body');
+    record('sysinfo: sections rendered',
+      body.textContent.includes('Browser') && body.textContent.includes('Storage') &&
+      body.textContent.includes('Screen'));
+    record('sysinfo: storage usage computed',
+      /records/.test(body.textContent) && /\d/.test(body.textContent));
+    await closeWin(win);
+  }
+
+  // --- global error check + summary ---
+  const leftover = wins().length;
+  record('all windows closed', leftover === 0, leftover + ' left open');
+  record('no console errors overall', errs.length === 0, errs.slice(0, 3).join(' | '));
+
+  const passed = results.filter(r => r.ok).length;
+  const fails = results.filter(r => !r.ok);
+  const banner = document.createElement('div');
+  banner.style.cssText = 'font-size:16px;font-weight:bold;margin-top:8px';
+  banner.textContent = `RESULT: ${passed}/${results.length} passed`;
+  banner.className = passed === results.length ? 'pass' : 'fail';
+  log.prepend(banner);
+  const fdiv = document.createElement('div');
+  fdiv.className = fails.length ? 'fail' : 'pass';
+  fdiv.style.cssText = 'font-weight:bold;margin:2px 0;white-space:pre-wrap';
+  fdiv.textContent = fails.length
+    ? 'FAILURES:\n' + fails.map(r => '  ' + r.name + (r.extra ? ' [' + String(r.extra).slice(0, 90).replace(/\n/g, ' ') + ']' : '')).join('\n')
+    : 'ALL PASSED';
+  log.prepend(fdiv);
+}
+window.addEventListener('load', () => {
+  main().catch(e => record('harness', false, e.message + '\n' + e.stack));
+});
+</script>
+</body>
+</html>

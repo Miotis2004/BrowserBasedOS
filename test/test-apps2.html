@@ -1,0 +1,408 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Apps gap-coverage harness</title>
+<style>body{font:13px monospace;margin:8px}#log div{padding:1px 0}
+.pass{color:green}.fail{color:red;font-weight:bold}iframe{border:1px solid #999}</style>
+</head>
+<body>
+<h3>Apps gap-coverage harness (features not exercised by test-apps.html)</h3>
+<div id="log"></div>
+<iframe id="os" src="/" width="1280" height="800"></iframe>
+<script>
+const log = document.getElementById('log');
+const results = [];
+function record(name, ok, extra) {
+  results.push({ name, ok, extra });
+  const div = document.createElement('div');
+  div.className = ok ? 'pass' : 'fail';
+  div.textContent = (ok ? 'PASS ' : 'FAIL ') + name + (extra ? ' — ' + extra : '');
+  log.appendChild(div);
+}
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const frame = () => document.getElementById('os').contentWindow;
+const doc = () => frame().document;
+const wmApi = () => frame().bos.wm;
+const vfsApi = () => frame().bos.vfs;
+
+let errs = [];
+function hookErrors() {
+  const w = frame();
+  const orig = w.console.error;
+  w.console.error = (...a) => { errs.push(a.map(String).join(' ')); orig.apply(w.console, a); };
+  w.addEventListener('error', (e) => errs.push('onerror: ' + (e.message || e)));
+  w.addEventListener('unhandledrejection', (e) =>
+    errs.push('rejection: ' + ((e.reason && e.reason.message) || e.reason)));
+}
+
+async function openApp(id, args) { const win = wmApi().openApp(id, args); await sleep(220); return win; }
+async function closeWin(win) { wmApi().closeWindow(win); await sleep(140); }
+const modalUp = () => !doc().querySelector('#modal-backdrop').classList.contains('hidden');
+const modalBtn = (text) =>
+  [...doc().querySelectorAll('#modal button')].find(b => b.textContent.trim() === text);
+async function answerPrompt(value) {
+  const inp = doc().querySelector('#modal input');
+  inp.value = value;
+  modalBtn('OK').click();
+  await sleep(200);
+}
+async function answerConfirm(label) {
+  const b = modalBtn(label) || doc().querySelector('#modal .btn.primary, #modal .btn.danger');
+  b.click();
+  await sleep(200);
+}
+const btnIn = (win, text) =>
+  [...win.el.querySelectorAll('button')].find(b => b.textContent.includes(text));
+function clickEl(el) { const C = frame().MouseEvent; el.dispatchEvent(new C('click', { bubbles: true })); }
+function keyDown(key, opts = {}, target) {
+  const C = frame().KeyboardEvent;
+  const ev = new C('keydown', Object.assign({ key, bubbles: true, cancelable: true }, opts));
+  (target || frame()).dispatchEvent(ev);
+}
+function pointerOn(el, type, x, y) {
+  const C = frame().PointerEvent;
+  el.dispatchEvent(new C(type,
+    { clientX: x, clientY: y, bubbles: true, cancelable: true, pointerId: 1, isPrimary: true }));
+}
+
+async function main() {
+  for (let i = 0; i < 60 && !frame().bos; i++) await sleep(100);
+  if (!frame().bos) { record('boot', false, 'bos never appeared'); return; }
+  hookErrors();
+  record('boot', true);
+
+  // --- calculator: physical keyboard input ---
+  {
+    const win = await openApp('calculator');
+    const disp = win.el.querySelector('#calc-display');
+    for (const k of ['7', '+', '8', '=']) keyDown(k);
+    await sleep(80);
+    record('calc: keyboard 7+8= via keydown', disp.textContent === '15', disp.textContent);
+    keyDown('Escape');
+    await sleep(60);
+    record('calc: Escape clears', disp.textContent !== '15', disp.textContent);
+    await closeWin(win);
+  }
+
+  // --- terminal: touch / cp / mv / help / clear ---
+  {
+    const win = await openApp('terminal');
+    const input = win.el.querySelector('#term-in');
+    const out = win.el.querySelector('#term-out');
+    const run = async (cmd) => { input.value = cmd; keyDown('Enter', {}, input); await sleep(280); };
+    await run('rm harness2');           // clean leftovers from earlier runs
+    await run('mkdir harness2');
+    await run('cd harness2');
+    await run('echo hello > a.txt');
+    await run('touch b.txt');
+    await run('clear');
+    await run('ls');
+    record('term: touch creates file',
+      out.textContent.includes('b.txt') && out.textContent.includes('a.txt'),
+      out.textContent.trim().replace(/\n/g, ' '));
+    await run('cp a.txt c.txt');
+    await run('cat c.txt');
+    record('term: cp copies content', out.textContent.includes('hello'));
+    await run('mv c.txt d.txt');
+    await run('clear');
+    await run('ls');
+    record('term: mv renames file', out.textContent.includes('d.txt') && !out.textContent.includes('c.txt'),
+      out.textContent.trim().replace(/\n/g, ' '));
+    await run('help');
+    record('term: help lists commands', out.textContent.includes('Available commands'));
+    await run('clear');
+    record('term: clear empties screen', out.textContent === '', JSON.stringify(out.textContent));
+    await run('cd /');
+    await run('rm harness2');
+    record('term: rm -r cleanup worked', !(await vfsApi().exists('/harness2')));
+    await closeWin(win);
+  }
+
+  // --- file manager: rename + move ---
+  {
+    try { await vfsApi().remove('/Documents/harness-rn.txt'); } catch {}
+    await vfsApi().write('/Documents/harness-rn.txt', 'x');
+    const win = await openApp('file-manager');
+    await sleep(300);
+    const row = [...win.el.querySelectorAll('.frow')]
+      .find(r => r.dataset.path === '/Documents/harness-rn.txt');
+    record('fm: seeded file listed', !!row);
+    clickEl(row);
+    await sleep(60);
+    clickEl(btnIn(win, 'Rename'));
+    await sleep(150);
+    await answerPrompt('harness-rn2.txt');
+    await sleep(300);
+    const gone = !(await vfsApi().exists('/Documents/harness-rn.txt'));
+    const rec = await vfsApi().stat('/Documents/harness-rn2.txt');
+    record('fm: rename works', gone && !!rec && rec.data === 'x');
+    await vfsApi().write('/Documents/harness-mv.txt', 'mv');
+    await sleep(300);
+    const row2 = [...win.el.querySelectorAll('.frow')]
+      .find(r => r.dataset.path === '/Documents/harness-mv.txt');
+    clickEl(row2);
+    await sleep(60);
+    clickEl(btnIn(win, 'Move'));
+    await sleep(150);
+    await answerPrompt('/Pictures');
+    await sleep(350);
+    const inDocs = await vfsApi().exists('/Documents/harness-mv.txt');
+    const inPics = await vfsApi().stat('/Pictures/harness-mv.txt');
+    record('fm: move works', !inDocs && !!inPics, `docs=${inDocs} pics=${!!inPics}`);
+    await closeWin(win);
+    try { await vfsApi().remove('/Pictures/harness-mv.txt'); } catch {}
+    try { await vfsApi().remove('/Documents/harness-rn2.txt'); } catch {}
+  }
+
+  // --- paint: rectangle shape + flood fill ---
+  {
+    const win = await openApp('paint');
+    const canvas = win.el.querySelector('#pt-canvas');
+    const r = canvas.getBoundingClientRect();
+    const pixels = () => {
+      const d = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] < 240 || d[i + 1] < 240 || d[i + 2] < 240) n++;
+      return n;
+    };
+    const tool = win.el.querySelector('#pt-tool');
+    const setTool = async (v) => {
+      tool.value = v;
+      tool.dispatchEvent(new (frame().Event)('change', { bubbles: true }));
+      await sleep(60);
+    };
+    await setTool('rect');
+    pointerOn(canvas, 'pointerdown', r.left + 60, r.top + 60);
+    pointerOn(canvas, 'pointermove', r.left + 200, r.top + 160);
+    pointerOn(canvas, 'pointerup', r.left + 200, r.top + 160);
+    await sleep(80);
+    const rectPx = pixels();
+    record('paint: rectangle draws pixels', rectPx > 100, rectPx + ' px');
+    await setTool('fill');
+    pointerOn(canvas, 'pointerdown', r.left + 20, r.top + 20);
+    pointerOn(canvas, 'pointerup', r.left + 20, r.top + 20);
+    await sleep(200);
+    const after = pixels();
+    record('paint: flood fill repaints canvas', after > rectPx + 1000, `${rectPx} -> ${after}`);
+    await closeWin(win);
+  }
+
+  // --- music synth: waveform choice ---
+  {
+    const win = await openApp('music-synth');
+    const wave = win.el.querySelector('#ms-wave');
+    record('synth: waveform selector present', !!wave && wave.options.length >= 3,
+      wave ? [...wave.options].map(o => o.value).join(',') : 'missing');
+    if (wave && wave.options.length >= 2) {
+      wave.value = wave.options[1].value;
+      wave.dispatchEvent(new (frame().Event)('change', { bubbles: true }));
+      await sleep(60);
+      const k = win.el.querySelector('#ms-keys').children[2];
+      const kr = k.getBoundingClientRect();
+      pointerOn(k, 'pointerdown', kr.left + 5, kr.top + 5);
+      await sleep(150);
+      // read status WHILE the note is held — pointerup would reset it to 'Stopped.'
+      const status = win.el.querySelector('#ms-status').textContent;
+      pointerOn(k, 'pointerup', kr.left + 5, kr.top + 5);
+      await sleep(80);
+      record('synth: chosen waveform used when playing',
+        status.includes(wave.value), `want=${wave.value} status="${status.trim()}"`);
+    }
+    await closeWin(win);
+  }
+
+  // --- clock: timer countdown + alarms add/delete ---
+  {
+    // pre-clean a harness alarm from earlier failed runs
+    const al = JSON.parse(frame().localStorage.getItem('bos.alarms') || '[]');
+    const alClean = al.filter(a => a.label !== 'Harness alarm');
+    if (alClean.length !== al.length)
+      frame().localStorage.setItem('bos.alarms', JSON.stringify(alClean));
+
+    const win = await openApp('clock');
+    await sleep(100);
+    const tabs = win.el.querySelectorAll('[data-tab]');
+    clickEl([...tabs].find(b => /timer/i.test(b.textContent)));
+    await sleep(100);
+    win.el.querySelector('#tm-min').value = '0';
+    win.el.querySelector('#tm-sec').value = '2';
+    clickEl(win.el.querySelector('#tm-reset'));
+    await sleep(60);
+    const disp0 = win.el.querySelector('#tm-display').textContent;
+    clickEl(win.el.querySelector('#tm-start'));
+    record('clock: timer loads inputs (00:02)', disp0 === '00:02', disp0);
+    await sleep(2700);
+    const disp1 = win.el.querySelector('#tm-display').textContent;
+    record('clock: timer counts down to zero', disp1 === '00:00', disp1);
+
+    clickEl([...tabs].find(b => /alarm/i.test(b.textContent)));
+    await sleep(100);
+    win.el.querySelector('#al-time').value = '07:30';
+    win.el.querySelector('#al-label').value = 'Harness alarm';
+    clickEl(win.el.querySelector('#al-add'));
+    await sleep(150);
+    const list = win.el.querySelector('#al-list');
+    record('clock: alarm added + listed',
+      list.textContent.includes('07:30') && list.textContent.includes('Harness alarm'));
+    const stored = JSON.parse(frame().localStorage.getItem('bos.alarms') || '[]');
+    record('clock: alarm persisted', stored.some(a => a.time === '07:30' && a.label === 'Harness alarm'));
+    const delBtn = [...list.querySelectorAll('button')].find(b => b.textContent.trim() === 'Delete');
+    clickEl(delBtn);
+    await sleep(150);
+    await answerConfirm('Delete');
+    await sleep(200);
+    record('clock: alarm deleted',
+      !win.el.querySelector('#al-list').textContent.includes('Harness alarm'));
+    await closeWin(win);
+  }
+
+  // --- calendar: edit to a NEW title (not just delete) ---
+  {
+    const pre = JSON.parse(frame().localStorage.getItem('bos.calendar') || '[]');
+    const preClean = pre.filter(e => !String(e.title).startsWith('Harness'));
+    if (preClean.length !== pre.length)
+      frame().localStorage.setItem('bos.calendar', JSON.stringify(preClean));
+    const win = await openApp('calendar');
+    await sleep(150);
+    const grid = win.el.querySelector('#cal-grid');
+    const today = new Date().getDate();
+    const cell = [...grid.children].find(c =>
+      c.firstElementChild && c.firstElementChild.textContent === String(today));
+    clickEl(cell);
+    await sleep(150);
+    await answerPrompt('Harness event');
+    await answerPrompt('10:00');
+    await sleep(120);
+    const chip = [...grid.querySelectorAll('div')]
+      .find(d => d.textContent.includes('Harness event') && d.title === 'Click to edit');
+    clickEl(chip);
+    await sleep(150);
+    await answerPrompt('Harness renamed');
+    await sleep(150);
+    await answerPrompt('11:00');
+    await sleep(150);
+    record('calendar: edit changes title + time', grid.textContent.includes('Harness renamed'),
+      grid.textContent.includes('Harness event') ? 'old chip still there' : '');
+    const stored = JSON.parse(frame().localStorage.getItem('bos.calendar') || '[]');
+    record('calendar: edit persisted',
+      stored.some(e => e.title === 'Harness renamed' && e.time === '11:00'));
+    frame().localStorage.setItem('bos.calendar',
+      JSON.stringify(JSON.parse(frame().localStorage.getItem('bos.calendar') || '[]')
+        .filter(e => !String(e.title).startsWith('Harness'))));
+    await closeWin(win);
+  }
+
+  // --- 2048: merges actually happen (a tile > 2 appears) ---
+  {
+    const win = await openApp('game-2048');
+    await sleep(120);
+    const board = win.el.querySelector('#gt-board');
+    const values = () => [...board.children].filter(c => c.textContent)
+      .map(c => parseInt(c.textContent, 10)).filter(n => !isNaN(n));
+    const keys = ['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown'];
+    for (let i = 0; i < 48; i++) { keyDown(keys[i % 4]); await sleep(45); }
+    const vs = values();
+    record('2048: merges occur (tile > 2 after 48 moves)',
+      vs.length > 0 && Math.max(...vs) > 2, 'max=' + (vs.length ? Math.max(...vs) : 'none'));
+    await closeWin(win);
+  }
+
+  record('no console errors (apps2)', errs.length === 0, errs.slice(0, 3).join(' | '));
+
+  // --- markdown viewer: actual rendering (headings/bold/lists) ---
+  {
+    const win = await openApp('markdown-viewer');
+    const src = win.el.querySelector('#md-src');
+    const prev = win.el.querySelector('#md-preview');
+    src.value = '# Hi there\n\nsome **bold** text\n\n- one\n- two';
+    src.dispatchEvent(new (frame().Event)('input', { bubbles: true }));
+    await sleep(150);
+    record('md: heading renders as <h1>', !!prev.querySelector('h1') &&
+      prev.querySelector('h1').textContent.includes('Hi there'),
+      prev.innerHTML.slice(0, 80));
+    record('md: bold + list render', !!prev.querySelector('strong, b') &&
+      prev.querySelectorAll('li').length >= 2);
+    await closeWin(win);
+  }
+
+  // --- calculator: exponent operator ---
+  {
+    const win = await openApp('calculator');
+    const disp = win.el.querySelector('#calc-display');
+    for (const k of ['2', '^', '1', '0', '=']) keyDown(k);
+    await sleep(80);
+    record('calc: 2^10 = 1024', disp.textContent === '1024', disp.textContent);
+    await closeWin(win);
+  }
+
+  // --- snake: real gameplay — wall collision ends the game ---
+  // (snake starts at x=9,y=10 heading right; ~11 ticks × 150ms to the wall)
+  {
+    const win = await openApp('snake');
+    clickEl(win.el.querySelector('#sk-start'));
+    await sleep(2600);
+    const overlay = win.el.querySelector('#sk-overlay');
+    const msg = win.el.querySelector('#sk-msg');
+    record('snake: wall collision triggers game over',
+      overlay.style.display === 'flex' && /Game over/i.test(msg.textContent),
+      `overlay=${overlay.style.display} msg="${msg.textContent}"`);
+    const again = win.el.querySelector('#sk-again');
+    record('snake: play-again button appears', again.style.display !== 'none');
+    clickEl(again);
+    await sleep(300);
+    record('snake: play again restarts',
+      overlay.style.display === 'none' && win.el.querySelector('#sk-score').textContent === '0',
+      `overlay=${overlay.style.display} score=${win.el.querySelector('#sk-score').textContent}`);
+    await closeWin(win);
+  }
+
+  // --- settings: reset all data (DESTRUCTIVE — runs last) ---
+  {
+    await vfsApi().write('/Documents/harness-marker.txt', 'm');
+    const win = await openApp('settings');
+    // capture document identity BEFORE the click — the reload can complete
+    // during answerConfirm's sleep, and then the old doc is already gone.
+    const oldDoc = frame().document;
+    clickEl(win.el.querySelector('#st-reset'));
+    await sleep(200);
+    record('reset: confirm modal appears', modalUp());
+    await answerConfirm('Erase everything');
+    let booted = false;
+    for (let i = 0; i < 80; i++) {
+      await sleep(100);
+      const w = frame();
+      if (w && w.document && w.document !== oldDoc && w.bos) { booted = true; break; }
+    }
+    record('reset: page reloaded after erase', booted);
+    hookErrors();
+    const markerGone = !(await vfsApi().exists('/Documents/harness-marker.txt'));
+    const welcome = await vfsApi().stat('/Documents/Welcome.txt');
+    record('reset: VFS wiped + reseeded', markerGone && !!welcome,
+      `markerGone=${markerGone} welcome=${!!welcome}`);
+    record('reset: localStorage bos.* cleared',
+      frame().localStorage.getItem('bos.todo') === null &&
+      frame().localStorage.getItem('bos.calendar') === null);
+    record('reset: no console errors', errs.length === 0, errs.slice(0, 3).join(' | '));
+  }
+
+  // summary (failures first, at the top, so snapshots show them)
+  const passed = results.filter(r => r.ok).length;
+  const fails = results.filter(r => !r.ok);
+  const banner = document.createElement('div');
+  banner.style.cssText = 'font-size:16px;font-weight:bold;margin-top:8px';
+  banner.textContent = `RESULT: ${passed}/${results.length} passed`;
+  banner.className = passed === results.length ? 'pass' : 'fail';
+  log.prepend(banner);
+  const fdiv = document.createElement('div');
+  fdiv.className = fails.length ? 'fail' : 'pass';
+  fdiv.style.cssText = 'font-weight:bold;margin:2px 0;white-space:pre-wrap';
+  fdiv.textContent = fails.length
+    ? 'FAILURES:\n' + fails.map(r => '  ' + r.name + (r.extra ? ' [' + String(r.extra).slice(0, 90).replace(/\n/g, ' ') + ']' : '')).join('\n')
+    : 'ALL PASSED';
+  log.prepend(fdiv);
+}
+window.addEventListener('load', () => {
+  main().catch(e => record('harness', false, e.message + '\n' + e.stack));
+});
+</script>
+</body>
+</html>

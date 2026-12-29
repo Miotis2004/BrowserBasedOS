@@ -1,0 +1,212 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Stage 4 test harness</title>
+<style>body{font:13px monospace;margin:8px}#log div{padding:1px 0}
+.pass{color:green}.fail{color:red;font-weight:bold}iframe{border:1px solid #999}</style>
+</head>
+<body>
+<h3>Stage 4 test harness (persistence flow + 10-window stress)</h3>
+<div id="log"></div>
+<iframe id="os" src="/" width="1280" height="760"></iframe>
+<script>
+const log = document.getElementById('log');
+const results = [];
+function record(name, ok, extra) {
+  results.push({ name, ok, extra });
+  const div = document.createElement('div');
+  div.className = ok ? 'pass' : 'fail';
+  div.textContent = (ok ? 'PASS ' : 'FAIL ') + name + (extra ? ' — ' + extra : '');
+  log.appendChild(div);
+}
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const frame = () => document.getElementById('os').contentWindow;
+const doc = () => frame().document;
+const wmApi = () => frame().bos.wm;
+const vfsApi = () => frame().bos.vfs;
+const wins = () => wmApi().listWindows();
+
+let errs = [];
+function hookErrors() {
+  const w = frame();
+  const orig = w.console.error;
+  w.console.error = (...a) => { errs.push(a.map(String).join(' ')); orig.apply(w.console, a); };
+  w.addEventListener('error', (e) => errs.push('onerror: ' + (e.message || e)));
+  w.addEventListener('unhandledrejection', (e) =>
+    errs.push('rejection: ' + ((e.reason && e.reason.message) || e.reason)));
+}
+
+function firePointer(target, type, x, y) {
+  const PE = frame().PointerEvent;
+  const ev = new PE(type, { clientX: x, clientY: y, bubbles: true, cancelable: true });
+  target.dispatchEvent(ev);
+}
+function dragWindow(win, dx, dy) {
+  const w = frame();
+  const titlebar = win.el.querySelector('.titlebar');
+  const r = titlebar.getBoundingClientRect();
+  firePointer(titlebar, 'pointerdown', r.left + 50, r.top + 10);
+  firePointer(w, 'pointermove', r.left + 50 + dx / 2, r.top + 10 + dy / 2);
+  firePointer(w, 'pointermove', r.left + 50 + dx, r.top + 10 + dy);
+  firePointer(w, 'pointerup', r.left + 50 + dx, r.top + 10 + dy);
+}
+function resizeWindow(win, dw, dh) {
+  const w = frame();
+  const se = win.el.querySelector('.rz-se');
+  const r = se.getBoundingClientRect();
+  firePointer(se, 'pointerdown', r.left + 2, r.top + 2);
+  firePointer(w, 'pointermove', r.left + 2 + dw / 2, r.top + 2 + dh / 2);
+  firePointer(w, 'pointermove', r.left + 2 + dw, r.top + 2 + dh);
+  firePointer(w, 'pointerup', r.left + 2 + dw, r.top + 2 + dh);
+}
+const modalBtn = (text) =>
+  [...doc().querySelectorAll('#modal button')].find(b => b.textContent.trim() === text);
+async function answerPrompt(value) {
+  const inp = doc().querySelector('#modal input');
+  inp.value = value;
+  modalBtn('OK').click();
+  await sleep(250);
+}
+async function openApp(id, args) { const win = wmApi().openApp(id, args); await sleep(240); return win; }
+async function closeWin(win) { wmApi().closeWindow(win); await sleep(150); }
+
+async function bootWait() {
+  for (let i = 0; i < 60 && !frame().bos; i++) await sleep(100);
+  return !!frame().bos;
+}
+
+async function main() {
+  if (!await bootWait()) { record('boot', false, 'bos never appeared'); return; }
+  hookErrors();
+  record('boot', true);
+
+  // ============ Part A: editor save -> FM -> terminal cat -> reload ============
+  const CONTENT = 'STAGE4 PERSISTENCE CHECK 12345';
+  try { await vfsApi().remove('/Documents/stage4.txt'); } catch { /* not there */ }
+
+  // A1: save a new file from the Text Editor via Save As
+  const ed = await openApp('text-editor');
+  const area = ed.el.querySelector('#te-area');
+  area.value = CONTENT;
+  const IE = frame().Event;
+  area.dispatchEvent(new IE('input', { bubbles: true }));
+  const saveAs = [...ed.el.querySelectorAll('button')].find(b => b.textContent.includes('Save As'));
+  saveAs.dispatchEvent(new (frame().MouseEvent)('click', { bubbles: true }));
+  await sleep(200);
+  await answerPrompt('/Documents/stage4.txt');
+  await sleep(250);
+  record('A1: editor Save As writes VFS',
+    (await vfsApi().read('/Documents/stage4.txt')) === CONTENT);
+  await closeWin(ed);
+
+  // A2: visible in File Manager
+  const fm = await openApp('file-manager');
+  await sleep(300);
+  const fmRow = [...fm.el.querySelectorAll('.frow')].some(r => r.dataset.path === '/Documents/stage4.txt');
+  record('A2: file visible in File Manager', fmRow);
+  await closeWin(fm);
+
+  // A3: cat it in Terminal
+  const runTerm = async (id) => {
+    const t = await openApp('terminal');
+    const input = t.el.querySelector('#term-in');
+    const out = t.el.querySelector('#term-out');
+    const KE = frame().KeyboardEvent;
+    input.value = 'cat /Documents/stage4.txt';
+    input.dispatchEvent(new KE('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await sleep(60);
+    const handlerRan = input.value === ''; // the handler clears the input synchronously
+    await sleep(840);
+    const text = out.textContent;
+    await closeWin(t);
+    return { text, handlerRan };
+  };
+  const t3 = await runTerm();
+  record('A3: terminal cat shows content', t3.text.includes(CONTENT),
+    t3.text.slice(-80).replace(/\n/g, ' | '));
+
+  // A4: survives iframe reload — wait for a NEW Document (contentWindow is a
+  // stable WindowProxy whose identity never changes; the old bos can be seen
+  // mid-navigation, which would run later steps against a dying document)
+  const oldDoc = frame().document;
+  frame().location.reload();
+  let booted = false;
+  for (let i = 0; i < 80; i++) {
+    await sleep(100);
+    const w = frame();
+    if (w && w.document && w.document !== oldDoc && w.bos) { booted = true; break; }
+  }
+  if (!booted) { record('A4: reload + boot', false, 'new document with bos never appeared'); return; }
+  hookErrors(); // listeners died with the old document
+  record('A4: reload produced new document', frame().document !== oldDoc);
+  const existsAfter = await vfsApi().exists('/Documents/stage4.txt');
+  const readAfter = await vfsApi().read('/Documents/stage4.txt');
+  record('A4: file survives reload (VFS)', existsAfter && readAfter === CONTENT);
+  const t5 = await runTerm('terminal');
+  record('A5: terminal cat after reload', t5.text.includes(CONTENT),
+    `handlerRan=${t5.handlerRan} tail: ` + t5.text.slice(-100).replace(/\n/g, ' | '));
+  const fm2 = await openApp('file-manager');
+  await sleep(300);
+  const fmRow2 = [...fm2.el.querySelectorAll('.frow')].some(r => r.dataset.path === '/Documents/stage4.txt');
+  record('A6: File Manager after reload', fmRow2);
+  await closeWin(fm2);
+  try { await vfsApi().remove('/Documents/stage4.txt'); } catch {}
+
+  // ============ Part B: 10-window stress ============
+  const TEN = ['file-manager', 'text-editor', 'terminal', 'calculator', 'paint',
+    'image-viewer', 'music-synth', 'calendar', 'clock', 'notes'];
+  const opened = [];
+  for (const id of TEN) opened.push(await openApp(id));
+  record('B1: 10 windows open', wins().length === 10, wins().length + ' open');
+
+  let dragOk = 0, resizeOk = 0, minOk = 0, restoreOk = 0;
+  for (const win of opened) {
+    const x0 = win.x, y0 = win.y, w0 = win.w, h0 = win.h;
+    dragWindow(win, 40, 30);
+    if (win.x !== x0 && win.y !== y0) dragOk++;
+    resizeWindow(win, 30, 20);
+    if (win.w !== w0 && win.h !== h0) resizeOk++;
+  }
+  record('B2: all 10 windows drag', dragOk === 10, dragOk + '/10 moved');
+  record('B3: all 10 windows resize', resizeOk === 10, resizeOk + '/10 resized');
+
+  for (const win of opened) {
+    win.el.querySelector('.min').dispatchEvent(new (frame().MouseEvent)('click', { bubbles: true }));
+    if (win.minimized && win.el.classList.contains('hidden')) minOk++;
+  }
+  record('B4: all 10 windows minimize', minOk === 10, minOk + '/10 minimized');
+
+  for (const win of opened) {
+    const tb = [...doc().querySelectorAll('.tb-app')]
+      .find(b => b.title === win.title || b.textContent.includes(win.title));
+    if (tb) tb.dispatchEvent(new (frame().MouseEvent)('click', { bubbles: true }));
+    await sleep(30);
+    if (!win.minimized && !win.el.classList.contains('hidden')) restoreOk++;
+  }
+  record('B5: taskbar restores all 10', restoreOk === 10, restoreOk + '/10 restored');
+
+  for (const win of opened.slice()) await closeWin(win);
+  record('B6: all 10 windows close', wins().length === 0, wins().length + ' left');
+  record('B7: no console errors (stage 4)', errs.length === 0, errs.slice(0, 3).join(' | '));
+
+  // summary (failures first, at the top, so snapshots show them)
+  const passed = results.filter(r => r.ok).length;
+  const fails = results.filter(r => !r.ok);
+  const banner = document.createElement('div');
+  banner.style.cssText = 'font-size:16px;font-weight:bold;margin-top:8px';
+  banner.textContent = `RESULT: ${passed}/${results.length} passed`;
+  banner.className = passed === results.length ? 'pass' : 'fail';
+  log.prepend(banner);
+  const fdiv = document.createElement('div');
+  fdiv.className = fails.length ? 'fail' : 'pass';
+  fdiv.style.cssText = 'font-weight:bold;margin:2px 0;white-space:pre-wrap';
+  fdiv.textContent = fails.length
+    ? 'FAILURES:\n' + fails.map(r => '  ' + r.name + (r.extra ? ' [' + String(r.extra).slice(0, 90).replace(/\n/g, ' ') + ']' : '')).join('\n')
+    : 'ALL PASSED';
+  log.prepend(fdiv);
+}
+window.addEventListener('load', () => {
+  main().catch(e => record('harness', false, e.message + '\n' + e.stack));
+});
+</script>
+</body>
+</html>

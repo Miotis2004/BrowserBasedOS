@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Browser OS</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body data-theme="dark">
+  <div id="desktop"></div>
+  <div id="windows"></div>
+  <nav id="taskbar">
+    <button id="start-btn" title="Start">⊞ Start</button>
+    <div id="taskbar-apps"></div>
+    <div id="taskbar-clock"></div>
+  </nav>
+  <div id="start-menu" class="hidden">
+    <input id="start-search" type="search" placeholder="Search apps…" autocomplete="off">
+    <div id="start-list"></div>
+  </div>
+  <ul id="context-menu" class="hidden"></ul>
+  <div id="modal-backdrop" class="hidden"><div id="modal"></div></div>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
